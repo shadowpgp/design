@@ -1,278 +1,230 @@
 # 159 - Controlled drain and shutdown
 
-Today a stop signal makes the proxy unbind its gateway ports at once, and nothing lets an administrator take an instance out of a pool without stopping it.
-This proposal orders the shutdown as not ready, hold, unbind, bounded drain, exit, and adds the instance states `cordoned` and `draining` with opt-in `POST /admin/cordon`, `POST /admin/uncordon` and `POST /admin/drain`.
-It reuses the per connection draining of [proposal 016](./016-virtual-cluster-lifecycle.md) and [proposal 083](./083-hot-reload-feature.md) unchanged, with one model for Kubernetes and for Podman hosts behind HAProxy.
-It is one of three proposals that answer the discussion on [kroxylicious#4705](https://github.com/kroxylicious/kroxylicious/issues/4705): the readiness verdict that carries the new states is defined in [design#158](https://github.com/kroxylicious/design/pull/158) and the configuration identity in [design#160](https://github.com/kroxylicious/design/pull/160).
+Today the only way to take a proxy instance out of service is to stop it.
+Nothing lets an administrator take it out of a pool first, close its connections without stopping it, or put it back.
+This proposal defines four operations on an instance, cordon, uncordon, drain and shutdown, and the states they produce, `cordoned`, `draining` and `drained`.
+The operations are served by an administrative listener of their own, absent unless configured, which authenticates every caller by a client certificate.
+The drain is the per connection drain of [proposal 016](./016-virtual-cluster-lifecycle.md) and [proposal 083](./083-hot-reload-feature.md), reused as implemented.
+This proposal is one of three answering [kroxylicious#4705](https://github.com/kroxylicious/kroxylicious/issues/4705): the readiness signal of [design#158](https://github.com/kroxylicious/design/pull/158) reports the states defined here, and [design#160](https://github.com/kroxylicious/design/pull/160) identifies the configuration an instance runs.
 
 ## Current situation
 
 A stop signal reaches the proxy only through the JVM shutdown hook that `Kroxylicious` registers, which calls `KafkaProxy.close()`.
-`KafkaProxy.doShutdown()` unbinds every gateway port, drains every serving virtual cluster in parallel, shuts the Netty event loop groups down, closes the meter registries and closes the virtual cluster registry, which waits up to 15 seconds for its lifecycle executor.
-The management server goes down in the Netty step, so `GET /livez` answers 200 throughout, and nothing marks the instance not ready.
-The quiet period and `shutdownTimeout` (`network.proxy` and `network.management`, defaults `2s` and `15s`) apply to the event loop groups after the drain, not to the continued acceptance the `shutdownQuietPeriod` documentation describes.
+`KafkaProxy.doShutdown()` unbinds every gateway port, drains every serving virtual cluster in parallel, shuts the Netty event loop groups down, closes the meter registries and closes the virtual cluster registry.
+The management server goes down in the Netty step, so `GET /livez` answers 200 until then and nothing marks the instance not ready.
+Three timed waits follow the unbind: `virtualClusters[].drainTimeout` (default `10s`), the `shutdownTimeout` of the event loop groups (`network.proxy` and `network.management`, default `15s`), and up to 15 seconds for the registry's lifecycle executor, which a normal shutdown does not consume.
+In the code the drain ends before the event loop groups begin to shut down, so the bounds add up, although proposal 016 and the proxy guide describe the drain as running inside the Netty shutdown window.
 
 `VirtualClusterLifecycle.startDraining()` moves a cluster from `serving` to `draining` and calls `ClientConnectionStateMachine.drain(timeout)` on a snapshot of its connections.
-Each connection stops reading, lets the requests it had admitted before the drain reach the Kafka broker, delivers the responses and closes once nothing is in flight.
-A frame already buffered when reading stopped is dropped unanswered, an idle connection closes at once, and a connection still busy at the deadline, `virtualClusters[].drainTimeout` (default `10s`), is closed anyway.
-The outcomes are counted on `kroxylicious_client_to_proxy_disconnects_total` as `cause="drain_completed"` and `cause="drain_timeout"`, and `kroxylicious_virtual_cluster_state_duration_seconds{state="draining"}` records the time spent draining.
-While a cluster is not `serving`, `VirtualClusterLifecycle.registerConnection()` refuses new connections and `KafkaProxyInitializer` closes the accepted channel at once, logging "Rejecting new connection - virtual cluster is draining".
-The in flight count rises for every request read from the client and falls when a response is forwarded.
-On the direct path (a virtual cluster without a router) a connection that sent a Produce request with `acks=0`, which has no response, therefore ends its drain with `drain_timeout` although nothing is outstanding.
+Each connection stops reading, lets the requests it had admitted reach the Kafka broker, delivers the responses and closes once nothing is in flight.
+A connection still busy at the deadline is closed anyway.
+While a cluster is not `serving`, a new connection is accepted and closed at once.
+On the direct path (a virtual cluster without a router) a connection that sent a Produce request with `acks=0` waits for the deadline, because its in flight count never discounts a request that has no response.
+That falls short of the Kafka client's view of in flight, which proposal 016 adopts, so it is a defect of the implementation and not a matter of design, and it belongs with the rework of that count in [kroxylicious#4366](https://github.com/kroxylicious/kroxylicious/issues/4366).
 
-The management server (`management.port` 9190, `management.bindAddress` `0.0.0.0` by default) serves `GET /livez` and, when `management.endpoints.prometheus` is present, `GET /metrics`, its only endpoint key.
-It answers GET only (405 otherwise), matches paths exactly (404 otherwise) and has neither TLS nor authentication.
-The operator points both probes of the proxy container at `/livez` and sets no `terminationGracePeriodSeconds`, `preStop` hook or rollout strategy.
-With defaults, today's worst case is `drainTimeout` plus `shutdownTimeout` plus the registry close, about 40 seconds, longer than the Kubernetes default grace period of 30 seconds and the Podman default stop timeout of 10 seconds.
-Exit codes follow [proposal 098](./098-kafkaproxy-threading-and-lifecycle.md): the entry point exits 0 after a clean shutdown and non zero on a lifecycle failure (1, and 2 for invalid command line input through picocli), and the status after a signal is decided by the JVM.
+The management server exists when `management` is configured (`port` 9190, `bindAddress` `0.0.0.0` by default) and serves `GET /livez` and, when enabled, `GET /metrics`.
+It answers GET only and has neither TLS nor authentication.
+The operator points both probes of the proxy container at `/livez` and sets no `terminationGracePeriodSeconds`, so the Kubernetes default of 30 seconds applies, less than the 40 seconds the three waits add up to with defaults.
 
 ## Motivation
 
-The motivation is availability across failure domains: the instances that matter may sit in different clusters or data centres run by different teams.
-The worked example throughout is a bank that runs the producing and consuming applications and a proxy tier (tier A) in its own Kubernetes cluster, managed by the operator.
-A brokerage runs the Kafka brokers and a proxy tier (tier B) on Podman hosts managed with Ansible, behind HAProxy in TCP mode, and only Kafka traffic crosses the boundary.
-The brokerage must be able to replace a tier B instance, and the bank a tier A pod, without the other side doing anything.
+An instance has to be replaceable without interrupting the clients it serves, and without anyone on the other side of its connections doing anything.
+That holds inside one cluster, and more so when the proxies of two organisations face each other across a boundary that only Kafka traffic crosses.
 
 Kafka has no equivalent of an HTTP/2 GOAWAY, so the proxy cannot tell a client to go elsewhere.
-The client reconnects to the addresses it was advertised, as proposal 016 also observes.
-So the external layer that owns the decision (kubelet and Service, HAProxy, DNS) must observe not ready before the ports go, otherwise clients bounce back to the leaving instance.
-Outside Kubernetes nothing fails a probe or replaces an instance, so each step of a Podman upgrade needs an operation a human or Ansible can call, with `kubectl cordon` and `kubectl drain` as the model.
+It can only close the connection, as proposal 016 also observes, and the client reconnects to the address it was advertised.
+The routing layer (a Service, a load balancer, DNS) therefore has to learn that the instance is leaving, and an administrator needs a way to say so before any connection is closed.
+Where no orchestrator replaces an instance, each step of a replacement needs an operation that a person or an automation can call, with `kubectl cordon` and `kubectl drain` as the model.
 
 ## Proposal
 
 ### Scope
 
-This proposal defines the externally triggered drain and its ordering guarantees, reusing the per connection mechanics of proposals 016 and 083 as implemented and leaving the 016 state model unchanged.
-Cross site routing and active checking of the data path are out of scope, as in design#158.
-The proposal depends on `GET /readyz` and `kroxylicious_proxy_state` from design#158 and adds the instance states and operations on top of them.
-As there, status codes are the contract, response bodies are diagnostics for a person, and the detail is on metrics.
-Statements about Kubernetes, Podman, systemd, HAProxy, Ansible and Kafka clients follow those platforms' documentation and are not verified in this repository.
+This proposal defines the operations cordon, uncordon, drain and shutdown, the instance states they produce, and the listener that serves them, in the same way on every platform.
+It reuses the per connection drain of proposals 016 and 083 and leaves the virtual cluster lifecycle of proposal 016 unchanged.
+It excludes cross site routing and active checking of the data path.
+The states it adds are reported by the readiness signal of design#158, `GET /readyz` and `kroxylicious_proxy_state`, and the operations work whether or not anything reads that signal.
 
 ### Instance states
 
-The proxy gains an instance level state: design#158 defines `kroxylicious_proxy_state{state}` with the values `starting`, `serving` and `stopping`, and this proposal adds `cordoned` and `draining`.
-In both new states `GET /readyz` answers 503 and `kroxylicious_proxy_ready` reads 0, and `kroxylicious_proxy_state` says which of the two it is.
-On its own design#158 reports `stopping` for the whole shutdown, and this proposal narrows it: `shutdown()` enters `draining`, and `stopping` covers only the Netty and registry step.
+| State | Kind | Readiness | New connections | Existing connections |
+| --- | --- | --- | --- | --- |
+| `starting` | transient | not ready | not served yet | none |
+| `serving` | resting | ready, if every virtual cluster serves | served | served |
+| `cordoned` | resting | not ready | served | served |
+| `draining` | transient | not ready | accepted and closed | drained |
+| `drained` | resting | not ready | accepted and closed | none |
+| `stopping` | transient | not ready | refused, the ports are unbound | drained, then none |
 
-Both are instance states, not virtual cluster transitions, because the 016 lifecycle has no edge from `draining` back to `serving` (see Rejected alternatives).
-An administrative drain closes the existing connections with the same per connection drain the lifecycle uses, bounded by each cluster's `drainTimeout`, and moves no virtual cluster out of `serving`.
-New connections are rejected only once the hold has elapsed, and from the instant the existing ones start closing, so that none escapes the drain.
-So `kroxylicious_virtual_cluster_state` stays `serving` during a cordon or an administrative drain.
+`starting`, `serving` and `stopping` are the states design#158 defines, and this proposal adds `cordoned`, `draining` and `drained`.
+An instance stays in a resting state until an operation moves it, and leaves a transient state by itself.
+The description of `kroxylicious_proxy_state` says which is which, and `serving` keeps its form because the virtual cluster lifecycle already publishes that name for its own resting state.
+No metric is added: the three new states are values of that state metric, which design#158 defines.
+An instance reports not ready from the instant it leaves `serving`, and ready again as soon as it is back in `serving` with its virtual clusters serving, so the routing layer learns of both with no delay added by the proxy.
 
-### Three operations
+These are states of the instance and not of its virtual clusters.
+No virtual cluster leaves `serving` during a cordon or a drain (see Rejected alternatives).
+The per connection drain of proposals 016 and 083 is the only drain mechanism, and the drain operation invokes it on every connection of the instance.
+`draining` ends when no connection is left, and at the latest at the largest `drainTimeout`.
+A client experiences a drain as a connection close, after its outstanding responses or at the deadline, and reconnects with its standard logic.
 
-Cordon, drain and shutdown nest from weakest to strongest.
+### Operations
 
-| Operation | Trigger | Readiness | New connections | Existing connections | Gateway ports | Ends in |
-| --- | --- | --- | --- | --- | --- | --- |
-| cordon | `POST /admin/cordon` | not ready | served | untouched | bound | `cordoned`, reversed by `POST /admin/uncordon` |
-| drain | `POST /admin/drain` | not ready | served during the hold, then accepted and closed | drained within `drainTimeout` after the hold | bound | `cordoned` |
-| shutdown | SIGTERM, SIGINT or `KafkaProxy.shutdown()` | not ready | served during the hold, then refused | drained within `drainTimeout` after the hold | unbound after the hold | process exit |
+| Operation | Trigger | Effect | Ends in |
+| --- | --- | --- | --- |
+| cordon | `POST /admin/cordon` | the instance reports not ready and keeps serving | `cordoned` |
+| uncordon | `POST /admin/uncordon` | the instance returns to service | `serving` |
+| drain | `POST /admin/drain` | new connections are closed on arrival and existing ones are drained within `drainTimeout`, with the ports still bound | `drained` |
+| shutdown | a stop signal, `KafkaProxy.shutdown()` or `POST /admin/shutdown` | the ports are unbound, existing connections are drained within `drainTimeout`, and the process exits | process exit |
 
-Cordon changes nothing but the readiness verdict: it lets the external layer stop sending new connections before anything else happens, and uncordon returns the instance to `serving`.
-The state lives in memory only, so a replaced instance starts `serving` once `STARTED`.
-A change to a payload transforming filter, the case design#160 describes, therefore needs every old instance drained, not only cordoned, before the first new one serves.
+Cordon changes nothing but the readiness verdict, which lets the routing layer stop sending new connections before any is closed.
+Drain closes every connection and keeps the ports bound (see Rejected alternatives).
+A drained instance holds no connection and releases nothing else: its virtual clusters stay `serving` and its configuration is intact.
+The states live in memory only, so an instance that restarts comes back `serving`.
 
-Drain holds for `drain.notReadyDelay` while still serving, then closes every connection.
-The ports stay bound and a connection that arrives during the drain is accepted and closed at once, as during a hot reload drain today, so uncordon resumes service without rebinding (see Rejected alternatives).
-Uncordon is refused during a drain, so a drain ends only in `cordoned` or in a shutdown.
+One rule gives the status code of every operation: 200 once the instance is where the operation asks it to be, 202 while the operation is taking it there, and 409 when the operation cannot take it there from its current state.
+Cordon asks for an instance that reports not ready until it is uncordoned, which holds in `cordoned`, `draining` and `drained`.
+Uncordon asks for `serving`, drain asks for `drained`, and shutdown asks for the end of the process.
 
-Shutdown is the sequence the issue asks for, with one step inserted:
+| Current state | cordon | uncordon | drain | shutdown |
+| --- | --- | --- | --- | --- |
+| `starting` | 409 | 409 | 409 | 202 |
+| `serving` | 200, to `cordoned` | 200 | 202, to `draining` | 202 |
+| `cordoned` | 200 | 200, to `serving` | 202, to `draining` | 202 |
+| `draining` | 200 | 409 | 202 | 202 |
+| `drained` | 200 | 200, to `serving` | 200 | 202 |
+| `stopping` | 409 | 409 | 409 | 202 |
 
-1. The instance enters `draining`, and `GET /readyz` answers 503 from now until the management server goes down in step 5.
-2. The instance holds for `drain.notReadyDelay`, still accepting and serving.
-3. Every gateway port is unbound, as today.
-4. Every serving virtual cluster drains through its lifecycle as today, bounded by the largest `drainTimeout`.
-5. The instance enters `stopping`, the Netty event loop groups shut down with their quiet period and timeout, the registries close, and the process exits with the status it has today.
+Cordon, uncordon and drain are idempotent, so a caller that lost an answer repeats the call, and repeating `POST /admin/drain` until it answers 200 is how a caller waits for the end of a drain.
+Shutdown never answers 200, because the listener goes before the process does, so its end is read as no answer, and a call repeated after a supervisor has restarted the process stops the new one.
+The status code is the contract, as for `GET /readyz`, and the body is the state word, a diagnostic for a person.
 
-The hold is measured from the moment the instance became not ready, so a shutdown or a second drain that arrives after the delay has elapsed does not wait again, and a drain in progress is joined rather than restarted.
-A stop signal during `starting` skips the hold, because the instance was never ready.
-A stop signal during a `reconfigure()` finds no coordination today, which is left to https://github.com/kroxylicious/design/pull/117.
+A caller that wants no connection refused or closed on arrival cordons the instance, waits until the routing layer has stopped sending it new ones, then drains it and stops it.
+The wait belongs to the caller, so the proxy has no delay of its own (see Rejected alternatives).
 
-### Why the hold
+### Shutdown
 
-The external layer acts asynchronously.
-On Kubernetes the endpoint controllers, kube-proxy and the load balancers remove a deleted pod while the kubelet delivers the stop signal at once, so a pod can receive new connections for a short time after SIGTERM (Kubernetes documentation, Termination of Pods).
-HAProxy marks a server DOWN only after `fall` consecutive failed checks spaced `inter` apart, so the hold must cover `fall` times `inter` plus the time taken to answer 503 (the check timeout applies only to an instance that does not answer).
+A stop signal, `KafkaProxy.shutdown()` and `POST /admin/shutdown` run one sequence, from any state.
 
-### Configuration
+1. The instance enters `stopping`, which design#158 reports as not ready.
+2. Every gateway port is unbound, as today.
+3. Every serving virtual cluster drains through its lifecycle, as today, within the largest `drainTimeout`.
+4. The event loop groups shut down with their quiet period and timeout, the registries close, and the process exits.
+
+The order is today's.
+A stop that finds the instance `draining` joins the drain in progress and keeps its deadline, and one that finds it `drained` has nothing left to drain.
+`POST /admin/shutdown` ends the process with the status of a clean exit, where a signal ends it with the status the JVM gives that signal.
+What follows is decided by whatever supervises the process: a Kubernetes Deployment starts the container again in place, and systemd and Podman do so only under a restart policy that applies to a clean exit.
+The route therefore stops an instance and does not replace it, which stays with the supervisor.
+A stop during a `reconfigure()` finds no coordination today, which design PR https://github.com/kroxylicious/design/pull/117 defines.
+
+### The administrative listener
+
+The four routes are served by a listener of their own, which exists only when the configuration has a `management.admin` block.
 
 ```yaml
-drain:
-  notReadyDelay: 5s   # default 0s
+management:
+  admin:
+    bindAddress: 0.0.0.0
+    port: 9191
+    tls:
+      key:
+        privateKeyFile: /opt/kroxylicious/admin/tls.key
+        certificateFile: /opt/kroxylicious/admin/tls.crt
+      trust:
+        storeFile: /opt/kroxylicious/admin/clients-ca.pem
+        storeType: PEM
 ```
 
-`drain.notReadyDelay` is a duration, `0s` by default: the time the instance keeps serving after reporting not ready, before unbinding (shutdown) or closing connections (administrative drain).
-`drain` is static like `management` and `network`, so changing it needs a restart.
-
-### The guarantee
-
-Every request that expects a response and that the proxy has started processing receives it, and no connection is severed in the middle of a request except at the deadline, the per cluster `drainTimeout`.
-Started processing means dispatched into the filter chain before reads were paused, and frames decoded later or still in the client's socket buffers are retried by the client after the reconnect.
-The proxy writes the responses it holds and closes, so a client that sent nothing after reads paused sees end of stream and reconnects at once.
-A client that kept writing may see a reset, because the operating system answers unread data with one, and the Kafka client treats both as a disconnect.
-The guarantee is bounded, not complete: a consumer whose long poll (`fetch.max.wait.ms` of minutes) is waiting on the Kafka broker outlives any reasonable `drainTimeout` and is closed at the deadline with `drain_timeout`.
-One accounting detail must be settled with this work: the in flight count must exclude requests that carry no response, or an `acks=0` producer connection waits the full deadline.
-`RequestFrame.hasResponse()` already identifies them for decoded and opaque frames alike.
-
-### What clients see
-
-Every pooled instance must advertise the load balancer or Service address, never its own (`advertisedBrokerAddressPattern` in the gateway documentation).
-An idempotent producer retries its unacknowledged batches with the same producer id and sequence numbers, and a producer without idempotence may duplicate them, as after any disconnect.
-Consumer group membership survives a reconnect shorter than the session timeout, and `acks=0` produce requests carry no response and may be lost on any close.
-The target of that reconnect can only be known to look healthy: its readiness is the verdict of design#158, and the proxy has no active upstream probe and no retry ([proposal 137](./137-configurable-upstream-connect-timeout.md)), so upstream facts move only with client traffic.
-
-### Administrative endpoints
-
-| Path | Method | Effect | Status |
-| --- | --- | --- | --- |
-| `/admin/cordon` | POST | state `cordoned`, a no-op when already `cordoned` or `draining` | 200 |
-| `/admin/uncordon` | POST | state `serving`, a no-op when already `serving` | 200, or 409 during a drain |
-| `/admin/drain` | POST | enter `draining`, hold, close every connection, return to `cordoned` | 202 while the drain runs, 200 once it has finished |
-
-The routes exist only when `management.endpoints.admin: {}` is present, accept POST without a body, and a GET to an admin path answers 405 like any other method on the existing routes.
-The status code is the contract, as for `GET /readyz`, and the body is the state word, a diagnostic for a person.
-Every operation is idempotent, so a caller that lost a response can repeat it, and repeating `POST /admin/drain` is how a caller waits for the end.
-It answers 202 until the last connection has closed or the deadline has passed, then 200, within `notReadyDelay` plus the largest `drainTimeout`.
-While the instance is `starting` or `stopping`, every route answers 409.
-The proxy image ships no curl (ubi9-micro, chosen by [proposal 149](./149-use-ubi9-micro-as-base-image.md) to minimise the attack surface), so on Kubernetes the calls go through `kubectl port-forward`, a sidecar or an operator action, and on a Podman host through curl from the host.
-
-### Kubernetes: the bank's tier A
-
-The operator writes `drain.notReadyDelay: 5s` into the generated configuration and sets `terminationGracePeriodSeconds: 45` on the pod template, with the readiness probe on `/readyz` as design#158 moves it.
-Three failed probes a second apart mark the pod not ready inside the hold.
-With defaults the grace period is `notReadyDelay` plus the largest `drainTimeout` plus the larger `shutdownTimeout` plus the registry close, 5 + 10 + 15 + 15 = 45 seconds, and at least that when any term is raised.
-The operator derives the sum from the configured values, and no `preStop` hook is needed, because the proxy holds itself.
-The operator does not enable `management.endpoints.admin` in this proposal, so no cordon exists for operator managed pods until the CRD toggle under Future work lands, and a pod leaves a Service only by failing its readiness probe or by deletion.
-Until then the Kubernetes way to avoid a window in which two configurations serve, which design#160 detects, is to set `spec.replicas` to zero around the change, or a `Recreate` strategy once a proposal exposes one.
-
-### Podman, systemd and HAProxy: the brokerage's tier B
-
-HAProxy reads tier B's readiness on the management port, which stays internal to the brokerage.
-The backend is the one in design#158, `option httpchk GET /readyz` with `check port 9190 inter 2s fall 2 rise 2` on its `default-server` line.
-With these values a server that answers 503 promptly is DOWN within four seconds of going not ready, so the brokerage sets `drain.notReadyDelay: 5s` in tier B's configuration, the floor.
-`on-marked-down shutdown-sessions` must not be set, because it would reset every Kafka connection the moment the server goes DOWN.
-`set server kafka/b2 state drain` on the HAProxy runtime API is the load balancer side of cordon, and `state maint` before the stop with `state ready` once the new instance reports the expected identity of design#160 is the hold that outlives a restart.
-`podman stop` sends SIGTERM and SIGKILLs after its timeout, 10 seconds by default, shorter than today's worst case.
-The stop timeout must cover the same sum as the Kubernetes grace period: `podman stop -t 45`, `--stop-timeout 45` on `podman run`, `stop_grace_period: 45s` in a compose file or `StopTimeout=45` in a Quadlet unit.
-`systemctl stop` of the unit is the systemd form of the stop step, and the unit's `TimeoutStopSec=` must leave room for `StopTimeout=`, otherwise systemd kills the stop command before the drain has finished.
-The brokerage publishes the management port on the operations network address only, as the `PublishPort=` line in design#158 shows, and `management.bindAddress` applies only where the binary runs directly.
-
-### Rolling replacement with Ansible
-
-The Podman equivalent of a Deployment rolling update is a play with `serial: 1`:
-
-```
-- hosts: tier_b
-  serial: 1
-  tasks:
-    - ansible.builtin.uri: { url: "http://{{ inventory_hostname }}:9190/admin/drain", method: POST, status_code: [200, 202] }
-      register: drain
-      until: drain.status == 200
-      retries: 20
-      delay: 1
-    - ansible.builtin.command: podman stop -t 45 kroxylicious
-    - containers.podman.podman_container: { name: kroxylicious, image: "{{ proxy_image }}", state: started, recreate: true, stop_timeout: 45 }
-    - ansible.builtin.uri: { url: "http://{{ inventory_hostname }}:9190/readyz" }
-      register: ready
-      until: ready.status == 200
-      retries: 30
-      delay: 2
-```
-
-The explicit `podman stop -t 45` precedes the recreate because a container created before this change carries Podman's default of 10 seconds, and the timeout only matters for a stop that arrives mid drain.
-The play reads status codes only: it repeats `POST /admin/drain` until it answers 200, then `GET /readyz` until the new instance answers 200.
-Before the next host the play reads the identity of design#160 from `GET /metrics` and checks that it carries the revision the play stamped.
-The loop works because every tier B instance advertises the HAProxy address, so clients that reconnect during the drain land on another host.
-While host `b2` drains, tier A sees `server_closed` on the upstream connections that ran through it, closes the matching client connections, and the applications reconnect through tier A.
-The bank sees one reconnect per affected client connection plus a few retried sends for requests tier A had written after `b2` stopped reading, never zero loss.
-A rise in `kroxylicious_client_to_proxy_disconnects_total{cause="server_closed"}` on tier A during a tier B rollout is therefore expected, not a fault, and no coordination crosses the boundary.
-
-### Metrics
-
-| Metric | Type | Labels | Description |
-| --- | --- | --- | --- |
-| `kroxylicious_client_to_proxy_disconnects_total` | counter | `virtual_cluster`, `node_id`, `cause` | Existing. `drain_completed` and `drain_timeout` count every drain's outcomes. |
-| `kroxylicious_virtual_cluster_state_duration_seconds` | timer | `virtual_cluster`, `state` | Existing. `state="draining"` is the per cluster drain duration at shutdown and hot reload. |
-| `kroxylicious_proxy_state` | StateSet gauge | `state` | design#158. Adds `cordoned` and `draining`. Time at `draining` is the administrative drain's duration. |
-
-A shutdown drain counts in steps 4 and 5 and `/metrics` disappears with the management event loop, so its outcome is reliably visible only in the logs ("All connections drained successfully", "Drain timeout expired").
-That is one more reason to drain administratively before a planned replacement.
-A connection that arrives while the instance drains is accepted and closed: a client that bounced back, the event the hold exists to prevent, and the sign that `notReadyDelay` does not cover the external layer.
-It is visible today as an INFO log line only, and a counter for it belongs with the failed connection follow-up that [proposal 154](./154-tls-connection-metrics.md) leaves open, so it is Future work here.
-No new disconnect cause is added: the state that follows `draining` tells the two drains apart.
-Proposal 083's two drain metrics were never implemented and are not reintroduced: the existing series above already carry the duration and the forced closes.
+`tls` is the existing `Tls` type, the block a gateway takes, so its cipher suites and the named groups of [proposal 144](./144-pqc-support.md) apply here too.
+`bindAddress` and `port` have no default, so the listener is bound only where the configuration says.
+It can sit on an operations network and be called from another host, for example the one that runs the load balancer.
+The listener accepts TLS 1.3 only and requires a client certificate that the trust store verifies, and that certificate is the identity of the caller.
+A block whose `trust` is absent or is not a trust store, whose client authentication mode is not `REQUIRED`, whose `protocols` allow a version older than TLS 1.3, or whose key material cannot be loaded keeps the proxy from starting, as a gateway with unusable TLS material does today.
+The key, certificate and trust store files are watched and reloaded as for a gateway, so a certificate or a certificate authority is replaced without a restart.
+The listener closes each connection after its answer and resumes no TLS session, so every call is verified against the current trust store.
+Every call is logged at INFO with the subject, issuer and serial number of the caller's certificate, its address, the operation and the resulting state.
 
 ## Security considerations
 
-The administrative routes mutate an instance over a server with no TLS or authentication, inside the trust boundary design#158 states for the management port.
-They are therefore absent unless `management.endpoints.admin` is present, and the operator does not enable them.
-Enabling them means restricting who can reach the management port: `management.bindAddress` or a published address on an operations network, a host firewall on Podman hosts, or a `NetworkPolicy` on Kubernetes.
-[Proposal 138](./138-kubernetes-network-policies.md) opens port 9190 to the scrape source, and no network rule can tell `GET /metrics` or `GET /readyz` from `POST /admin/drain`, so enabling the routes trusts whatever reaches the port for the scrape or the health check with them.
-The design does not rest on that restriction alone.
-The routes are POST only, because a mutating GET could be triggered by a scraper, a browser or a misdirected health check.
-They refuse a request that carries an `Origin` header, which browsers send on cross origin requests and curl and Ansible never do.
-They accept no payload and change no configuration, which stays with design PR 117.
-A caller can only take an instance out of its pool, put it back and close its client connections, and repeated drains are the abuse the port restriction prevents.
-Every operation is logged at INFO with the caller's address, the operation and the resulting state.
-`ProxyCordon`, `ProxyUncordon` and `ProxyDrain` with a `ClientActor` are suggested names for the audit logging design in https://github.com/kroxylicious/design/pull/85, which defines no action for cordon, drain or reconfigure today.
+The operations are mutating: whoever can call them can close every client connection of an instance, keep it out of its pool and stop it.
+Restricting who can reach a port is therefore not enough, and every call is authenticated.
+
+- The listener is absent unless configured, and it is separate from the management port, so a rule that opens port 9190 to a health check or to a scraper opens nothing here.
+- Authentication is mutual TLS: the caller proves possession of a private key, no secret crosses the network, and the same handshake gives confidentiality and integrity.
+  There is no mode without it, and TLS 1.3 keeps the client certificate itself out of sight of whoever reads the traffic.
+- Authorisation is the trust store: every certificate it verifies may call every operation.
+  The certificate authority behind it should therefore issue the callers' certificates only, and not the listener's own.
+- The proxy checks no revocation list, so one certificate is withdrawn by replacing the authority or by issuing short lived certificates.
+  A reload that fails keeps the previous trust store and logs a warning, as for a gateway, so a replacement has to be checked.
+- The routes are POST only, take no payload and change no configuration.
+  They refuse with 403 a request that carries an `Origin` header, which a browser adds to every POST and command line clients do not.
+- `ProxyCordon`, `ProxyUncordon`, `ProxyDrain` and `ProxyShutdown` with a `ClientActor` are suggested names for the audit logging of design PR https://github.com/kroxylicious/design/pull/85, which defines `ProxyStop` for the stop itself and no action for a caller's request today.
+
+What remains is the holder of a valid certificate, who can take every instance that trusts it out of service, put it back and stop it, and nothing more: no route reads or changes configuration, credentials or traffic.
+Restricting who reaches the listener at the network stays worthwhile as a second layer, not as the barrier.
+The readiness and metrics routes stay on the management port, inside the trust boundary design#158 states, and they expose states, not operations.
 
 ## Affected/not affected projects
 
 Affected:
 
-- `kroxylicious-runtime`: the instance state and the shutdown sequence, the rejection of new connections during a drain, the POST routes on the management server, the `drain` section, `management.endpoints.admin`, the in flight accounting fix, and tests.
-- `kroxylicious-kubernetes/kroxylicious-operator`: `drain.notReadyDelay` in the generated configuration, under the image rule of design#158, and `terminationGracePeriodSeconds` on the pod template, with reconciler tests.
-- `kroxylicious-docs`: a shutdown and drain section in the proxy guide (sequence, `drainTimeout`, drain causes, administrative routes and their security requirements, Podman, systemd, HAProxy and Ansible guidance), a corrected `shutdownQuietPeriod` description, the operator guide's grace period and a changelog entry.
+- `kroxylicious-runtime`: the instance states, the four operations, the administrative listener with a TLS context and a file watcher taken out of the gateway model, POST dispatch, and tests.
+- `kroxylicious-kubernetes/kroxylicious-operator`: `terminationGracePeriodSeconds` on the pod template, set above the sum of the three waits, with reconciler tests.
+  The operator computes the value, so it is not one of the user owned `podSpec` fields of [proposal 151](./151-proxy-pod-scheduling.md).
+  It does not configure the administrative listener in this proposal, so an operator managed pod has no cordon and no drain, and leaves a Service when it is deleted.
+- `kroxylicious-docs`: the operations and the listener in the proxy guide, with the sequence cordon, wait, drain, stop and the stop timeout that has to cover the three waits on each platform, the description of the virtual cluster `serving` state on a drained instance, the descriptions of `shutdownQuietPeriod` and of the relation between `drainTimeout` and `shutdownTimeout`, which do not match the code, the grace period in the operator guide, and a changelog entry.
 - `compose/`: a `stop_grace_period` in the example, which has none today.
 
 Not affected:
 
 - `kroxylicious-api`, the filters and the plugin APIs.
-- `kroxylicious-kubernetes/kroxylicious-kubernetes-api`: no CRD change, and exposing `drainTimeout` and the hold is Future work.
-- `kroxylicious-kubernetes/kroxylicious-admission`: the injected sidecar runs the same sequence with the default `0s` hold, because its only clients are the containers of its own pod, and its probes are design#158's concern.
+- `kroxylicious-kubernetes/kroxylicious-kubernetes-api`: no CRD change.
+- `kroxylicious-kubernetes/kroxylicious-admission`: the injected sidecar runs the same shutdown.
 - `kroxylicious-app`: the shutdown hook and the exit codes are unchanged.
 
 ## Compatibility
 
 ### Upgrading
 
-The shutdown sequence changes for every instance: it now reports not ready before it unbinds.
-With the default hold of `0s` nothing else changes, and the difference is visible only through `/readyz` and `kroxylicious_proxy_state`, both new.
-Under the operator the change is larger and is stated in the release notes: pods stay in Terminating about five seconds longer, the kubelet waits up to 45 seconds instead of 30 before killing one, and the first reconciliation after the upgrade rolls the pods.
-`drain` is a new configuration key and the proxy rejects unknown keys, so a proxy that predates this change fails at startup on a configuration that carries it.
-The operator therefore writes `drain.notReadyDelay` only for the proxy image it was released with, and follows the image rule of design#158 for an overridden one: today's behaviour, a warning, and an explicit setting to opt in.
-Outside Kubernetes the same order applies by hand: upgrade the instances, then add the key.
-The description of `shutdownQuietPeriod` in both guides changes to match the code, the setting's behaviour does not.
+`management.admin` is a new configuration key and the proxy rejects unknown keys, so an instance is upgraded before the key is added to its configuration, and the key is removed again before a downgrade.
+Under the operator the kubelet waits longer before it kills a pod that is still shutting down, because the grace period grows from the Kubernetes default to cover the three waits.
 
 ### Mixed versions
 
-`drain` and `management.endpoints.admin` are additive and optional: a configuration without them produces today's management server and, with the default hold, today's shutdown duration.
-A fleet can run both versions while it is upgraded: an older instance shuts down as today, has no administrative routes, and never reports `cordoned` or `draining`.
+The change is additive: a configuration without `management.admin` gives today's management server and today's shutdown.
+An instance that predates the change has no administrative routes and never reports `cordoned`, `draining` or `drained`.
 
 ## Future work
 
-- `drainTimeout` and the hold on the CRD: `5s` suits ClusterIP Services, and a `loadBalancer` ingress ([proposal 134](./134-shared-loadbalancer-service-config.md)) whose cloud load balancer drops a node only after its own checks may need more.
-- An operator driven cordon, for example through a pod annotation, and a CRD toggle for the administrative operations.
-- Hardening the administrative listener: a bearer token, TLS reusing the existing `Tls` types, or a loopback or Unix domain socket listener separate from the probe listener.
-- A counter of connections rejected while the instance or a virtual cluster drains, shaped with the failed connection follow-up of proposal 154.
-- Audit events for cordon, uncordon and drain under design PR 85, and coordination between `reconfigure()` and shutdown with design PR 117.
-- Synthesised early responses for long polling consumers during a drain, a filter SPI addition that proposal 016 identifies.
+- A cordon and a drain for operator managed pods, which needs certificates for the listener and a way to name one pod in them, and `drainTimeout` on the CRD.
+- A list of permitted certificate subjects, or of operations per caller, on the listener.
+- A counter of connections closed on arrival while the instance or a virtual cluster drains, shaped with the failed connection follow-up of [proposal 154](./154-tls-connection-metrics.md) and with design PR https://github.com/kroxylicious/design/pull/148, which counts the connections its own filter rejects.
 
 ## Rejected alternatives
 
-### A `preStop` sleep instead of an in process hold
+### A delay inside the proxy between not ready and the drain
 
-A `preStop` hook that sleeps is the usual Kubernetes workaround for the endpoint removal race.
-Rejected because it exists on one platform only, so Podman and systemd deployments would need a different mechanism for the same step, and because an `httpGet` lifecycle handler only issues GET, so it could not call `POST /admin/drain` either.
+An earlier draft kept the instance serving for a configured time after it reported not ready, before it unbound its ports or closed connections, so that the routing layer had time to notice.
+Rejected because the delay is a stay in `cordoned` that the caller can ask for itself, and because only the caller knows how long its routing layer takes.
+A connection that reaches an instance stopped without a cordon is refused, and the Kafka client retries it.
+That is the case of every pod the operator manages until it has a cordon.
 
-### Unbinding the ports during an administrative drain
+### A bearer token, or the network alone
 
-The shutdown path keeps the issue's literal order of not ready, unbind, drain.
-For the administrative drain unbinding is rejected because uncordon would then have to rebind, which can fail when another process has taken the port.
+Rejected because a token in a file would authenticate the holders of one shared secret and not a caller, would cross the network on every call, and would need TLS on the listener all the same.
+A restriction by bind address, firewall, `NetworkPolicy`, loopback or socket permissions authenticates nobody: it limits who can reach the routes.
+
+### The routes on the management port
+
+Rejected because TLS is decided per connection, before the path is known: requiring a client certificate on port 9190 would lock out the kubelet's probes, which present none, and a token checked on the administrative paths alone would cross in clear.
+
+### Unbinding the ports during a drain
+
+A shutdown unbinds the ports and a drain does not, because uncordon would then have to bind them again, which can fail when another process has taken a port.
 
 ### Cordon and drain as virtual cluster lifecycle transitions
 
-Rejected because the 016 state machine has no way back from `draining`, and adding one would give a published state a second meaning.
-A draining cluster is on its way out, while an administrative drain is an instance stepping aside with its configuration intact.
-It would also show `draining` on `kroxylicious_virtual_cluster_state` for a cluster whose configuration has not changed, while the external layer reads the instance.
+Rejected because the lifecycle of proposal 016 has no edge from `draining` to `serving`, and adding one would give a published state a second meaning.
+A draining cluster is on its way out, while a drained instance has stepped aside with its configuration intact.
+It would also show `draining` on `kroxylicious_virtual_cluster_state` for a cluster whose configuration has not changed, while the routing layer reads the instance.

@@ -75,7 +75,7 @@ The verdict is computed on every request from the proxy and virtual cluster life
 A 500 from `RoutingHttpServer` or no answer at all reads as not ready too: the signal fails closed.
 
 The response body is a diagnostic for a person with `curl` on a host that is not scraped, not a contract, and nothing should parse it.
-It is `ready`, or `not ready` followed by one instance level reason: `proxy: starting`, `proxy: stopping`, `virtual clusters: not all serving`, or one of the drain proposal's two states.
+It is `ready`, or `not ready` followed by one instance level reason: `proxy: starting`, `proxy: stopping`, `virtual clusters: not all serving`, or one of the drain proposal's three states.
 It names no virtual cluster, counts none and carries no failure detail, so it says nothing about what the instance fronts.
 Which cluster, and why, is read from the metrics and the logs.
 
@@ -84,11 +84,11 @@ Which cluster, and why, is read from the metrics and the logs.
 An instance is ready when all of the following hold:
 
 - the proxy has finished starting, which after an all or nothing startup means the management port and every gateway are bound,
-- the instance is not cordoned, draining or stopping, the first two being the drain proposal's states, and
+- the instance is not stopping, and not cordoned, draining or drained, the drain proposal's three states, and
 - every configured virtual cluster is serving.
 
 On its own this proposal reports `stopping` from the `shutdown()` call until the management server goes, so the 503 is observable through the whole drain.
-Once the drain proposal lands, `draining` covers its hold, the unbind and the drain, and `stopping` the Netty shutdown and registry close, so the not ready span does not change.
+The drain proposal does not change that: a shutdown enters `stopping` at once from any state.
 
 The configured virtual clusters are those of the last configuration the instance accepted, the one the identity proposal reports.
 When that set changes at runtime, a cluster being removed or replaced counts as not serving until the change is committed, a newly added one counts only once committed, and a removed one no longer counts.
@@ -126,7 +126,7 @@ The startup duration proposal 098 asked for is already recorded by `kroxylicious
 
 | Metric | Type | Labels | Description |
 |---|---|---|---|
-| `kroxylicious_proxy_state` | StateSet gauge | `state` | 1 for the current state, 0 otherwise: `starting`, `serving`, `stopping`, plus the drain proposal's `cordoned` and `draining` |
+| `kroxylicious_proxy_state` | StateSet gauge | `state` | 1 for the current state, 0 otherwise: `serving` (resting), `starting` and `stopping` (transient), plus the drain proposal's `cordoned` and `drained` (resting) and `draining` (transient) |
 | `kroxylicious_proxy_ready` | Gauge, 0 or 1 | none | The readiness verdict, evaluated at scrape time by the function that answers `/readyz` |
 | `kroxylicious_proxy_to_server_failed_connections_total` | Counter | `virtual_cluster`, `target_cluster`, `stage`, `tls_protocol`, `tls_ciphersuite`, `tls_named_group` | Upstream connections that failed before they were established, by the stage that failed: `connect` or `tls_handshake` |
 
@@ -168,7 +168,7 @@ Each Kubernetes mechanism has a counterpart:
 | `startupProbe` | `GET /readyz` 503, then 200 | Podman startup health check (`--health-startup-cmd` or `HealthStartupCmd=`) with `Notify=healthy`, so systemd reports the unit started once it passes |
 | `readinessProbe`, `Service` endpoints follow it | `GET /readyz`, `kroxylicious_proxy_ready` | HAProxy `option httpchk` on the management port |
 | `PodMonitor` | `GET /metrics` | static Prometheus targets on the management port |
-| Deployment rolling update gated on readiness | `/readyz` 200 on the new instance before the next is replaced | Ansible play with `serial: 1` waiting for `/readyz` 200 on each host (drain proposal) |
+| Deployment rolling update gated on readiness | `/readyz` 200 on the new instance before the next is replaced | Ansible play with `serial: 1` waiting for `/readyz` 200 on each host |
 
 The image has no HTTP client, so the distribution and the image gain `bin/kroxylicious-probe.sh <path>`, which issues `GET <path>` to the local management port and fails unless the status is 200.
 It uses the bash the start scripts already need and its `/dev/tcp` redirection, a Red Hat build time feature to confirm during implementation, with a probe binary as the fallback, a package that proposal 149 shrank the image to avoid.
@@ -186,7 +186,7 @@ backend kafka
     server b3 10.0.1.13:9292
 ```
 
-HAProxy marks a server DOWN after `fall` failed checks `inter` apart, so at least `fall` times `inter` plus the time to answer is the latency the drain proposal's hold covers.
+HAProxy marks a server DOWN after `fall` failed checks `inter` apart, so the drain proposal's caller waits at least `fall` times `inter` plus the time to answer after a cordon.
 
 ### Collation per failure domain
 

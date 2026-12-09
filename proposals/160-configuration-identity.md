@@ -158,7 +158,7 @@ The fragments of a configuration split over several files, as design PR https://
 A key store, trust store, password file or ACL rules file the configuration points at is a referenced resource: it contributes its path and stays out.
 An environment difference that matters shows on another axis: a wrong trust store fails the handshake, which the connection error counters and the log already report.
 A value that differs per host, such as a bind address, is declared configuration and gives every host its own digest.
-The instances of a tier are therefore given identical files, and a restriction of the management port that differs per host is made outside them, by a published address or a firewall.
+The instances of a tier are therefore given identical files, and a restriction of the management port or of the administrative listener of design#159 that differs per host is made outside them, by a published address or a firewall.
 
 ### What changes in the operator and the webhook
 
@@ -178,7 +178,7 @@ Outside Kubernetes no component changes: whoever produces the configuration file
 **Readiness.** The verdict of design#158 says whether an instance serves every virtual cluster of the configuration its identity names.
 Adding `and on (job, instance) kroxylicious_proxy_ready == 1` after the join restricts the query to ready instances, the case of two configurations serving at once.
 
-**Drain.** A rolling replacement under design#159 reads the identity of a new instance back before it moves to the next one.
+**Drain.** A rolling replacement built on design#159 can read back the identity of a new instance before it moves on.
 
 **Dynamic reload.** [Proposal 083](./083-hot-reload-feature.md) added `KafkaProxy.reconfigure()`, which nothing in the shipped binary calls.
 Once something calls it, the identity names the last configuration the instance accepted and moves when a reconfigure is committed.
@@ -245,7 +245,7 @@ The change is additive: an upgraded instance gains one metric and one log line, 
 
 **Safe rollout across a tier.** Rolling a configuration change through a tier without a window in which two configurations serve is the same problem whatever triggers it, and deserves its own proposal, which would build on the identity.
 
-**Authenticating the management port.** It would add a layer in front of the identity, and design#159 lists it for its administrative routes.
+**Authenticating the management port.** It would add a layer in front of the identity, and design#158 leaves it to a hardening proposal.
 
 **Plugin redaction hook.** A way for a plugin configuration to mark a plain string field as secret, so that it leaves the canonical form as a `PasswordProvider` value does.
 

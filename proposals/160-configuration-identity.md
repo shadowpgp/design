@@ -233,7 +233,7 @@ Not affected:
 
 An existing configuration parses unchanged and runs as before, with the revision `UNKNOWN` and, without a key, the digest `unavailable`.
 `metadata` is a new top level key and the parser rejects unknown keys, so a proxy that predates this change fails at startup on a configuration that carries it, including after a downgrade.
-The operator and the webhook therefore write `metadata` under the same image rule as design#158: with an overridden proxy image, no `metadata`, a warning, and an explicit setting to opt in.
+The operator and the webhook therefore write `metadata` under the same image rule as design#158: only for an image whose proxy version, known or told through `KROXYLICIOUS_IMAGE_VERSION` or `spec.proxyImageVersion`, accepts the key, and otherwise no `metadata`, with a warning when the version is not known.
 The old and the new pods of a rollout share one ConfigMap, so a pod of the previous image that starts during the rollout that brings this change reads the stamped configuration and fails until the rollout replaces it.
 Outside Kubernetes the same order applies by hand: upgrade the instances, then stamp the configuration, and remove `metadata` again before a downgrade.
 
